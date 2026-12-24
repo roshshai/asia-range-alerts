@@ -1,0 +1,45 @@
+name: Asia Range Breakout alerts
+
+on:
+  schedule:
+    - cron: "*/5 * * * *"     # backup timer; cron-job.org is the reliable trigger
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: asia-alerts
+  cancel-in-progress: false
+
+jobs:
+  check-signal:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Check Asia breakout and send Telegram alert
+        env:
+          TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          RISK_USD: ${{ vars.RISK_USD || '200' }}
+        run: python asia_alerts.py
+
+      - name: Save state
+        if: always()
+        run: |
+          git config user.name "asia-alerts-bot"
+          git config user.email "asia-alerts-bot@users.noreply.github.com"
+          if [ -f asia_state.json ]; then git add asia_state.json; fi
+          git diff --cached --quiet && exit 0
+          git commit -m "Update Asia alert state"
+          for attempt in 1 2 3; do
+            git push && exit 0
+            git fetch origin main
+            git rebase -X theirs origin/main || { git rebase --abort; exit 0; }
+          done
