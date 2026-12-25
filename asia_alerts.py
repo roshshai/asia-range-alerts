@@ -27,16 +27,18 @@ STATE_FILE = "asia_state.json"
 RISK_USD = float(os.environ.get("RISK_USD", "200"))
 
 
-def fetch_klines(symbol="XAUUSDT", interval="15m", limit=300):
-    url = ("https://api.binance.com/api/v3/klines?"
-           + urllib.parse.urlencode({"symbol": symbol, "interval": interval, "limit": limit}))
+def fetch_klines(limit=300):
+    # OKX public candles (Binance returns HTTP 451 from GitHub's US runners)
+    url = ("https://www.okx.com/api/v5/market/candles?"
+           + urllib.parse.urlencode({"instId": "XAU-USDT-SWAP",
+                                     "bar": "15m", "limit": limit}))
     req = urllib.request.Request(url, headers={"User-Agent": "asia-range-alerts"})
     with urllib.request.urlopen(req, timeout=30) as r:
-        rows = json.load(r)
+        rows = json.load(r)["data"]
     bars = []
-    for row in rows:
+    for row in reversed(rows):  # OKX returns newest first
         bars.append({
-            "t": datetime.fromtimestamp(row[0] / 1000, tz=timezone.utc),
+            "t": datetime.fromtimestamp(int(row[0]) / 1000, tz=timezone.utc),
             "o": float(row[1]), "h": float(row[2]),
             "l": float(row[3]), "c": float(row[4]),
         })
@@ -87,6 +89,10 @@ def main():
     state = load_state()
     if state.get("last_alert_date") == today:
         print("Already alerted today, skipping.")
+        return
+    # Gold market closed on Christmas and New Year
+    if (now_ist.month, now_ist.day) in ((12, 25), (1, 1)):
+        print(f"Gold market closed today ({today}, holiday), skipping.")
         return
     # Only check during London entry window 11:30-17:30 IST, Mon-Fri
     minutes = now_ist.hour * 60 + now_ist.minute
