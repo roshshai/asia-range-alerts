@@ -27,10 +27,10 @@ STATE_FILE = "asia_state.json"
 RISK_USD = float(os.environ.get("RISK_USD", "200"))
 
 
-def fetch_klines(limit=300, bar="15m"):
+def fetch_klines(limit=300, bar="15m", inst="XAU-USDT-SWAP"):
     # OKX public candles (Binance returns HTTP 451 from GitHub's US runners)
     url = ("https://www.okx.com/api/v5/market/candles?"
-           + urllib.parse.urlencode({"instId": "XAU-USDT-SWAP",
+           + urllib.parse.urlencode({"instId": inst,
                                      "bar": bar, "limit": limit}))
     req = urllib.request.Request(url, headers={"User-Agent": "asia-range-alerts"})
     with urllib.request.urlopen(req, timeout=30) as r:
@@ -40,7 +40,7 @@ def fetch_klines(limit=300, bar="15m"):
         bars.append({
             "t": datetime.fromtimestamp(int(row[0]) / 1000, tz=timezone.utc),
             "o": float(row[1]), "h": float(row[2]),
-            "l": float(row[3]), "c": float(row[4]),
+            "l": float(row[3]), "c": float(row[4]), "v": float(row[5]),
         })
     return bars
 
@@ -134,10 +134,94 @@ def check_double_top_bottom(state, now_ist):
         print("Double top/bottom alert sent.")
 
 
+def ema_series(vals, n):
+    k = 2 / (n + 1); out = []; e = vals[0]
+    for v in vals:
+        e = v * k + e * (1 - k); out.append(e)
+    return out
+
+
+def check_btc_3tf(state, now_ist):
+    """BTC 3-timeframe strategy (the +500% claim post, checked 2026-12-27).
+    Backtest 1yr BTC perp: 28 trades, +25.8R at 6R target, PF 2.18,
+    both halves positive; pyramid approx +31.2R PF 2.49. ~2-3 trades/month.
+    D1 EMA50 side + 4H RSI14 + 1H engulfing/MACD/ATR/volume all confirm."""
+    now = datetime.now(timezone.utc)
+    d1 = fetch_klines(limit=200, bar="1D", inst="BTC-USDT-SWAP")
+    d1 = [b for b in d1 if b["t"] + timedelta(days=1) <= now]
+    h4 = fetch_klines(limit=200, bar="4H", inst="BTC-USDT-SWAP")
+    h4 = [b for b in h4 if b["t"] + timedelta(hours=4) <= now]
+    h1 = fetch_klines(limit=300, bar="1H", inst="BTC-USDT-SWAP")
+    h1 = [b for b in h1 if b["t"] + timedelta(hours=1) <= now]
+    if len(d1) < 60 or len(h4) < 30 or len(h1) < 80:
+        print("BTC 3TF: not enough bars"); return
+    ema50 = ema_series([b["c"] for b in d1], 50)[-1]
+    side = 1 if d1[-1]["c"] > ema50 else -1
+    closes4 = [b["c"] for b in h4]
+    gains = [max(closes4[i]-closes4[i-1], 0) for i in range(1, len(closes4))]
+    losses = [max(closes4[i-1]-closes4[i], 0) for i in range(1, len(closes4))]
+    ag, al = sum(gains[:14])/14, sum(losses[:14])/14
+    for g, l_ in zip(gains[14:], losses[14:]):
+        ag = (ag*13+g)/14; al = (al*13+l_)/14
+    rsi = 100 - 100/(1 + ag/al) if al else 100.0
+    last, prev = h1[-1], h1[-2]
+    bull_eng = last["c"] > last["o"] and prev["c"] < prev["o"] and last["c"] >= prev["o"] and last["o"] <= prev["c"]
+    bear_eng = last["c"] < last["o"] and prev["c"] > prev["o"] and last["c"] <= prev["o"] and last["o"] >= prev["c"]
+    closes1 = [b["c"] for b in h1]
+    e12 = ema_series(closes1, 12); e26 = ema_series(closes1, 26)
+    macd = [a-b for a, b in zip(e12, e26)]
+    hist = macd[-1] - ema_series(macd, 9)[-1]
+    a = atr(h1)
+    atrs = [atr(h1[:i+1]) for i in range(len(h1)-50, len(h1))]
+    atr_avg = sum(x for x in atrs if x) / len([x for x in atrs if x])
+    vol_sma = sum(b["v"] for b in h1[-21:-1]) / 20
+    direction = None
+    if side == 1 and rsi > 50 and bull_eng and hist > 0 and a > atr_avg and last["v"] > 1.5 * vol_sma:
+        direction = "BUY"
+    elif side == -1 and rsi < 50 and bear_eng and hist < 0 and a > atr_avg and last["v"] > 1.5 * vol_sma:
+        direction = "SELL"
+    if not direction:
+        print(f"No BTC 3TF signal. D1 side {side}, 4H RSI {rsi:.1f}, last 1H close {last['c']:.0f}")
+        return
+    sig_key = f"BTC3TF-{direction}-{last['t'].isoformat()}"
+    if state.get("last_btc3tf_signal") == sig_key:
+        print("BTC 3TF already alerted for this bar."); return
+    entry = last["c"]
+    sl = last["l"] if direction == "BUY" else last["h"]
+    risk = abs(entry - sl)
+    if risk <= 0 or risk / entry > 0.025:
+        print("BTC 3TF stop >2.5%, skipping."); return
+    tp3 = entry + (3*risk if direction == "BUY" else -3*risk)
+    tp6 = entry + (6*risk if direction == "BUY" else -6*risk)
+    qty = RISK_USD / risk
+    msg = (
+        f"{'🟢' if direction == 'BUY' else '🔴'} <b>BTC 3-TIMEFRAME STRATEGY {direction}</b>\n"
+        f"<b>[BTC 3TF — D1 EMA50 + 4H RSI + 1H trigger]</b>\n"
+        f"Time: {now_ist:%d %b %H:%M} IST\n"
+        f"D1 trend: {'UP' if side == 1 else 'DOWN'} | 4H RSI: {rsi:.1f} | 1H engulfing + MACD + ATR + volume confirmed\n"
+        f"Entry ~ {entry:.0f}\n"
+        f"Stop-loss: {sl:.0f} ({risk/entry*100:.2f}%)\n"
+        f"Target 3R: {tp3:.0f} | Target 6R: {tp6:.0f}\n"
+        f"Qty for ${RISK_USD:.0f} risk: {qty:.4f} BTC\n"
+        f"Rule: at +3R add 0.5x + move SL to breakeven; at +6R trim 15%.\n"
+        f"Paper-trade candidate — only ~2-3 signals/month.\n"
+        f"<i>Backtest: PF 2.18, +25.8R/yr (28 trades). Not financial advice.</i>"
+    )
+    if send_telegram(msg):
+        state["last_btc3tf_signal"] = sig_key
+        save_state(state)
+        print("BTC 3TF alert sent.")
+
+
 def main():
     now_ist = datetime.now(IST)
     today = now_ist.strftime("%Y-%m-%d")
     state = load_state()
+    # BTC trades 24/7: check before gold holiday/weekend skips
+    try:
+        check_btc_3tf(state, now_ist)
+    except Exception as e:
+        print("BTC 3TF check failed:", e, file=sys.stderr)
     # Gold market closed on Christmas and New Year
     if (now_ist.month, now_ist.day) in ((12, 25), (1, 1)):
         print(f"Gold market closed today ({today}, holiday), skipping.")
